@@ -9,3 +9,6 @@ Record all changes, ideas, and relevant context here. Each agent should append a
 - Enhanced flowacc.js UI with iteration slider, AOI centering, and safer geometry handling while keeping hydrology comments up to date.
 
 - Added watershedcreator.js to build watersheds with optional outlet snapping, accumulation preview, and area reporting; updated README contents.
+
+- Added `archydro.js` with an Arc Hydro-style workflow in GEE that chains DEM conditioning, D8 routing, stream extraction, stream linking/order, catchment propagation, and vectorized drainage/catchment outputs.
+- Updated README with the new `archydro.js` entry and usage notes so future contributors can extend the consolidated workflow script.
