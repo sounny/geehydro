@@ -16,3 +16,5 @@ Record all changes, ideas, and relevant context here. Each agent should append a
 - Added `reviews/djoukbala-2026-mekerra-flood-susceptibility.md`, a critical review of Djoukbala et al. (2026, GeoHazards) on AHP flood susceptibility mapping in the Mekerra Wadi watershed, assessed as a replication target for GEE Hydro (TWI/SPI from flow accumulation, drainage density, distance to streams, weighted overlay, ROC validation). Notes two checks a GEE replication should add that the paper omits: spatially blocked validation and AHP weight sensitivity analysis.
 
 - Added `twi.js` (Topographic Wetness Index), `spi.js` (Stream Power Index), and `floodsusc.js` (ten-factor AHP flood susceptibility overlay replicating Djoukbala et al. 2026 for the Mekerra Wadi watershed, using the paper's Table 4 weights and class breaks; CHIRPS precipitation, MERIT Hydro streams, ESA WorldCover 2021 LULC, OpenLandMap soil texture proxy). All three pass `node --check`. README contents and the site Findings list updated to point at the new tools and the review.
+
+- Linked the new GEE Sample Scripts repository (https://github.com/sounny/gee) from the project site under a new Related section.
