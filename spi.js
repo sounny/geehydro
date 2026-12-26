@@ -84,12 +84,30 @@ function computeSpi(aoi) {
 // Return the user's drawn geometry if present, otherwise fall back to the
 // default Mekerra Wadi AOI.
 function getActiveAoi() {
-  var layers = Map.drawingTools().layers();
-  for (var i = 0; i < layers.length(); i++) {
-    var layer = layers.get(i);
-    if (layer.geometries().length() > 0) {
-      return layer.toGeometry();
+  // The drawing-tools API surface varies between Code Editor versions, so
+  // every access is guarded: any failure falls back to the default AOI
+  // instead of stopping the script.
+  try {
+    var layers = Map.drawingTools().layers();
+    var count = (typeof layers.length === 'function') ? layers.length() : layers.length;
+    if (typeof count !== 'number') {
+      count = ee.Number(count).getInfo();
     }
+    for (var i = 0; i < count; i++) {
+      var layer = (typeof layers.get === 'function') ? layers.get(i) : layers[i];
+      if (layer && layer.geometries) {
+        var geoms = layer.geometries();
+        var gcount = (typeof geoms.length === 'function') ? geoms.length() : geoms.length;
+        if (typeof gcount !== 'number') {
+          gcount = ee.Number(gcount).getInfo();
+        }
+        if (gcount > 0) {
+          return layer.toGeometry();
+        }
+      }
+    }
+  } catch (e) {
+    // No usable drawn geometry: fall through to the default AOI.
   }
   return defaultAoi;
 }
