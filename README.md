@@ -18,7 +18,13 @@ This repository contains resources for the Google Earth Engine Hydro project. Ou
 - `snappourpoint.js` – snap a pour point to the highest accumulation within a radius.
 - `streamorder.js` – compute Strahler stream order for derived stream networks.
 - `basinpolygons.js` – convert basin rasters to vector catchment polygons.
+- `streamsegmentation.js` – segment a thresholded stream grid at junctions into uniquely labeled stream links (Arc Hydro `StrLnk` equivalent).
+- `catchmentgrid.js` – delineate a local catchment grid by propagating stream link IDs upstream against D8 flow directions (bounded-iteration approximation of Arc Hydro `Cat`).
+- `drainageline.js` – vectorize segmented stream links into `LineString` drainage features carrying `GridCode`/`LinkID`.
+- `adjointcatchment.js` – merge each local catchment with all upstream catchments draining through it using D8 link-outlet topology and report the largest 10 areas.
+- `drainagepoint.js` – extract one catchment outlet point per stream link at its maximum flow accumulation cell.
 - `archydro.js` – run an Arc Hydro-style end-to-end workflow (conditioning to drainage/catchment outputs).
+- `arc-hydro.md` – study note mapping David Maidment and Esri's Arc Hydro Terrain Preprocessing and Watershed Processing chains to GEE Hydro tools.
 - `twi.js` – compute the Topographic Wetness Index (TWI) from SRTM slope and MERIT Hydro upstream area.
 - `spi.js` – compute the Stream Power Index (SPI) following Djoukbala et al. (2026).
 - `floodsusc.js` – flood susceptibility mapping for the Mekerra Wadi watershed (Algeria): ten-factor AHP weighted overlay replicating Djoukbala et al. (2026, *GeoHazards* 7(4), 117) in Earth Engine.
