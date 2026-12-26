@@ -12,3 +12,5 @@ Record all changes, ideas, and relevant context here. Each agent should append a
 
 - Added `archydro.js` with an Arc Hydro-style workflow in GEE that chains DEM conditioning, D8 routing, stream extraction, stream linking/order, catchment propagation, and vectorized drainage/catchment outputs.
 - Updated README with the new `archydro.js` entry and usage notes so future contributors can extend the consolidated workflow script.
+
+- Added `reviews/djoukbala-2026-mekerra-flood-susceptibility.md`, a critical review of Djoukbala et al. (2026, GeoHazards) on AHP flood susceptibility mapping in the Mekerra Wadi watershed, assessed as a replication target for GEE Hydro (TWI/SPI from flow accumulation, drainage density, distance to streams, weighted overlay, ROC validation). Notes two checks a GEE replication should add that the paper omits: spatially blocked validation and AHP weight sensitivity analysis.
