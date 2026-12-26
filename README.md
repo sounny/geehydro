@@ -19,6 +19,10 @@ This repository contains resources for the Google Earth Engine Hydro project. Ou
 - `streamorder.js` – compute Strahler stream order for derived stream networks.
 - `basinpolygons.js` – convert basin rasters to vector catchment polygons.
 - `archydro.js` – run an Arc Hydro-style end-to-end workflow (conditioning to drainage/catchment outputs).
+- `twi.js` – compute the Topographic Wetness Index (TWI) from SRTM slope and MERIT Hydro upstream area.
+- `spi.js` – compute the Stream Power Index (SPI) following Djoukbala et al. (2026).
+- `floodsusc.js` – flood susceptibility mapping for the Mekerra Wadi watershed (Algeria): ten-factor AHP weighted overlay replicating Djoukbala et al. (2026, *GeoHazards* 7(4), 117) in Earth Engine.
+- `reviews/` – critical reviews of published workflows assessed as replication targets for this project.
 
 ## Running the example
 
