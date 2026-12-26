@@ -348,7 +348,7 @@ function buildAdjointCatchments(flowDir, links, linkIds, catchment, aoi, workPro
       var nextStr = ee.String(nextLinkDict.get(curr, '0'));
       var hasNext = nextStr.compareTo('0').neq(0);
       var nextNum = ee.Number.parse(nextStr).toInt();
-      var notSeen = visited.contains(nextNum).not();
+      var notSeen = ee.Number(visited.contains(nextNum)).not();
       var shouldStep = hasNext.and(notSeen);
       return ee.Dictionary({
         curr: ee.Algorithms.If(shouldStep, nextStr, '0'),
