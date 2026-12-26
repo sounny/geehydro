@@ -6,17 +6,29 @@
 // features: one LineString feature per stream link, each carrying its link
 // identifier as both GridCode and LinkID.
 //
+// Working resolution and computation-graph strategy:
+// - Working resolution is 90 m: D8 flow direction ('dir') and upstream
+//   drainage area ('upa', converted to approximate 90 m upstream cell counts)
+//   are derived directly from MERIT Hydro (MERIT/Hydro/v1_0_1) on its fixed
+//   north-up EPSG:4326 3-arc-second (~90 m) grid, avoiding the 30 m SRTM
+//   resampling and 100-iteration flow-accumulation chain that exceeds Earth
+//   Engine's computation-graph limits.
+// - Every intermediate raster is clipped to the active AOI and collapsed onto
+//   the fixed 90 m grid with .reproject() before connectedComponents,
+//   reduceRegion, reduceToVectors, and a single AOI-wide stream pixel sample
+//   (avoiding per-link nested .sample() calls inside map).
+//
 // Method:
-// 1. Derive D8 flow direction (Arc Hydro powers-of-two coding), iterative D8
-//    flow accumulation, binary stream grid, and junction-cut stream link IDs
-//    (same approach as streams.js and streamsegmentation.js).
-// 2. Run reduceToVectors on the clipped stream link grid to obtain each
+// 1. Load conditioned 90 m D8 flow direction and upstream cell count from
+//    MERIT Hydro, threshold streams, and compute junction-cut stream link IDs
+//    (same approach as streamsegmentation.js).
+// 2. Run reduceToVectors on the clipped 90 m stream link grid to obtain each
 //    link's spatial footprint and LinkID inside the study area.
 // 3. Because Earth Engine's reduceToVectors only outputs polygon, bounding-
-//    box, or centroid geometries (not polylines), sample each link's stream
-//    pixel centers inside its vectorized footprint, sort them by ascending
-//    flow accumulation (upstream-to-downstream), and connect them into a
-//    single LineString per link.
+//    box, or centroid geometries (not polylines), sample all stream pixel
+//    centers across the AOI once, group by LinkID, sort each link's vertices
+//    by ascending flow accumulation (upstream-to-downstream), and connect
+//    them into a single LineString per link.
 // 4. Keep only line geometries (filtering out any single-pixel reaches that
 //    cannot form a 2-vertex LineString) and print the feature count.
 //
@@ -27,100 +39,84 @@
 // vectorized drainage lines with GridCode/LinkID only and does not build
 // FromNode/ToNode network records.
 
-// Default AOI covering a sub-basin of the Mekerra Wadi watershed in
-// north-western Algeria, sized for interactive D8 routing at 90 m scale.
+// Default AOI covering a small sub-basin of the Mekerra Wadi watershed in
+// north-western Algeria (~0.14 x 0.12 deg), sized for interactive 90 m routing.
 var defaultAoi = ee.Geometry.Rectangle([-0.68, 34.82, -0.54, 34.94]);
 
-// Analysis scale (m) used for reductions, vectorization, and sampling.
+// Fixed 90 m working resolution and Earth Engine aggregation safeguards.
 var ANALYSIS_SCALE_M = 90;
+var MERIT_CELL_AREA_M2 = ANALYSIS_SCALE_M * ANALYSIS_SCALE_M;
+var MAX_PIXELS = 1e9;
+var TILE_SCALE = 4;
+var MAX_COMPONENT_SIZE = 512;
 
-// DEM options (first band used; USGS SRTMGL1 selected by default).
-var demList = {
-  'USGS SRTMGL1': ee.Image('USGS/SRTMGL1_003'),
-  'HydroSHEDS 03VFDEM': ee.Image('WWF/HydroSHEDS/03VFDEM'),
-  'JAXA AW3D30 (mosaic)': ee.ImageCollection('JAXA/ALOS/AW3D30/V4_1').mosaic(),
-  'NASA ASTER GED': ee.Image('NASA/ASTER_GED/AG100_003'),
-  'Copernicus GLO-30 (mosaic)': ee.ImageCollection('COPERNICUS/DEM/GLO30').mosaic(),
-  'USGS GTOPO30': ee.Image('USGS/GTOPO30'),
-  'NOAA ETOPO1': ee.Image('NOAA/NGDC/ETOPO1')
-};
-
-// Shared 3x3 D8 neighborhood tables following the repository convention.
+// Shared 3x3 D8 neighborhood tables in Earth Engine neighborhoodToBands
+// [dx, dy] order (dx: -1=W, +1=E; dy: -1=N, +1=S on a north-up grid).
+// Arc Hydro / MERIT Hydro D8 powers-of-two coding:
+// 1=E, 2=SE, 4=S, 8=SW, 16=W, 32=NW, 64=N, 128=NE.
 var D8_OFFSETS = [
-  [-1, -1], [-1, 0], [-1, 1],
-  [ 0, -1],          [ 0, 1],
-  [ 1, -1], [ 1, 0], [ 1, 1]
+  [-1, -1], [0, -1], [1, -1],
+  [-1,  0],          [1,  0],
+  [-1,  1], [0,  1], [1,  1]
 ];
 var D8_DIRECTIONS = [32, 64, 128, 16, 1, 8, 4, 2];
 var D8_INFLOW_DIR = [2, 4, 8, 1, 16, 128, 64, 32];
-var D8_DISTANCES = [Math.SQRT2, 1, Math.SQRT2, 1, 1, Math.SQRT2, 1, Math.SQRT2];
+var VALID_DIR_IN = [-128, 1, 2, 4, 8, 16, 32, 64, 128];
+var VALID_DIR_OUT = [128, 1, 2, 4, 8, 16, 32, 64, 128];
 
-// Compute D8 flow direction from a single-band DEM.
-// Returns byte image with Arc Hydro D8 codes (0, 1, 2, 4, 8, 16, 32, 64, 128).
-function D8Algorithm(dem) {
-  var band = ee.String(dem.bandNames().get(0));
-  var neighborhood = dem.neighborhoodToBands(ee.Kernel.square(1));
-  var center = neighborhood.select(band.cat('_0_0'));
+// Load hydrologically conditioned 90 m D8 flow direction and upstream cell
+// count from MERIT Hydro on its fixed north-up EPSG:4326 3-arc-second grid,
+// clipped immediately to the active AOI.
+function loadMeritHydro(aoi) {
+  var merit = ee.Image('MERIT/Hydro/v1_0_1');
+  var workProj = merit.select('dir').projection();
 
-  var maxSlope = ee.Image(-9999);
-  var flowDir = ee.Image(0).byte();
+  var fdir = merit.select('dir')
+    .unmask(0)
+    .remap(VALID_DIR_IN, VALID_DIR_OUT, 0)
+    .byte()
+    .clip(aoi)
+    .reproject(workProj)
+    .rename('flowDirection');
 
-  for (var i = 0; i < 8; i++) {
-    var row = D8_OFFSETS[i][0];
-    var col = D8_OFFSETS[i][1];
-    var bandName = band
-      .cat('_')
-      .cat(ee.Number(row).format('%d'))
-      .cat('_')
-      .cat(ee.Number(col).format('%d'));
-    var neighbor = neighborhood.select(bandName);
-    var slope = center.subtract(neighbor).divide(D8_DISTANCES[i]);
-    var dirImg = ee.Image.constant(D8_DIRECTIONS[i]).byte();
-    var replace = slope.gt(maxSlope).and(slope.gt(0));
-    maxSlope = maxSlope.where(replace, slope);
-    flowDir = flowDir.where(replace, dirImg);
-  }
-  return flowDir.rename('flowDirection');
-}
+  var acc = merit.select('upa')
+    .unmask(0)
+    .multiply(1e6)
+    .divide(MERIT_CELL_AREA_M2)
+    .max(1)
+    .toFloat()
+    .clip(aoi)
+    .reproject(workProj)
+    .rename('flowAccum');
 
-// Compute D8 flow accumulation using bounded iterative upstream routing.
-function flowAccumulation(flowDir, aoi, iterations) {
-  iterations = iterations || 100;
-  var acc = ee.Image.constant(1).toFloat().rename('flowAccum');
-  var kernel = ee.Kernel.square(1);
-
-  for (var step = 0; step < iterations; step++) {
-    var accNeigh = acc.neighborhoodToBands(kernel);
-    var dirNeigh = flowDir.neighborhoodToBands(kernel);
-    var contrib = ee.Image(0).toFloat();
-
-    for (var j = 0; j < 8; j++) {
-      var row = D8_OFFSETS[j][0];
-      var col = D8_OFFSETS[j][1];
-      var dirBand = 'flowDirection_' + row + '_' + col;
-      var accBand = 'flowAccum_' + row + '_' + col;
-      var mask = dirNeigh.select(dirBand).eq(D8_INFLOW_DIR[j]);
-      contrib = contrib.add(accNeigh.select(accBand).updateMask(mask).unmask(0));
-    }
-    acc = contrib.add(1).rename('flowAccum');
-  }
-  return acc.clip(aoi);
+  return {
+    fdir: fdir,
+    acc: acc,
+    proj: workProj
+  };
 }
 
 // Segment a binary stream grid at junctions (2+ upstream stream neighbors)
-// and remap to sequential int32 LinkIDs (1..N).
-function segmentStreams(flowDir, streams, aoi, scale) {
+// and remap to sequential int32 LinkIDs (1..N) on the fixed 90 m grid.
+function segmentStreams(flowDir, streams, aoi, workProj, scale) {
   var kernel = ee.Kernel.square(1);
-  var streamBin = streams.unmask(0).gt(0).byte().rename('stream');
+  var streamBin = streams
+    .unmask(0)
+    .gt(0)
+    .byte()
+    .clip(aoi)
+    .reproject(workProj)
+    .rename('stream');
+
   var streamNeigh = streamBin.neighborhoodToBands(kernel);
   var dirNeigh = flowDir.unmask(0).neighborhoodToBands(kernel);
 
   var upstreamStreamCount = ee.Image(0).byte();
   for (var j = 0; j < 8; j++) {
-    var row = D8_OFFSETS[j][0];
-    var col = D8_OFFSETS[j][1];
-    var streamBand = 'stream_' + row + '_' + col;
-    var dirBand = 'flowDirection_' + row + '_' + col;
+    var dx = D8_OFFSETS[j][0];
+    var dy = D8_OFFSETS[j][1];
+    var streamBand = 'stream_' + dx + '_' + dy;
+    var dirBand = 'flowDirection_' + dx + '_' + dy;
     var neighborIsStream = streamNeigh.select(streamBand).eq(1);
     var neighborFlowsIn = dirNeigh.select(dirBand).eq(D8_INFLOW_DIR[j]);
     upstreamStreamCount = upstreamStreamCount.add(
@@ -128,20 +124,29 @@ function segmentStreams(flowDir, streams, aoi, scale) {
     );
   }
 
-  var junctions = streamBin.eq(1).and(upstreamStreamCount.gte(2));
-  var cutStreams = streamBin.eq(1).and(junctions.not()).selfMask();
+  var junctions = streamBin.eq(1)
+    .and(upstreamStreamCount.gte(2))
+    .clip(aoi)
+    .reproject(workProj);
+  var cutStreams = streamBin.eq(1)
+    .and(junctions.not())
+    .selfMask()
+    .clip(aoi)
+    .reproject(workProj);
   var baseLinks = cutStreams
-    .connectedComponents(kernel, 1024)
+    .connectedComponents(kernel, MAX_COMPONENT_SIZE)
     .select('labels')
-    .toInt64();
+    .toInt64()
+    .clip(aoi)
+    .reproject(workProj);
 
   // Junction cells inherit the link ID of their downstream stream neighbor.
   var linkNeigh = baseLinks.unmask(0).neighborhoodToBands(kernel);
   var downstreamLink = ee.Image(0).toInt64();
   for (var k = 0; k < 8; k++) {
-    var dRow = D8_OFFSETS[k][0];
-    var dCol = D8_OFFSETS[k][1];
-    var linkBand = 'labels_' + dRow + '_' + dCol;
+    var dDx = D8_OFFSETS[k][0];
+    var dDy = D8_OFFSETS[k][1];
+    var linkBand = 'labels_' + dDx + '_' + dDy;
     var flowsToNeighbor = flowDir.eq(D8_DIRECTIONS[k]);
     var neighborLink = linkNeigh.select(linkBand).unmask(0);
     downstreamLink = downstreamLink.where(
@@ -153,24 +158,32 @@ function segmentStreams(flowDir, streams, aoi, scale) {
   var rawLinks = baseLinks.unmask(0)
     .where(junctions.and(downstreamLink.gt(0)), downstreamLink);
 
-  var remainingJunctions = junctions.and(rawLinks.eq(0)).selfMask();
+  var remainingJunctions = junctions
+    .and(rawLinks.eq(0))
+    .selfMask()
+    .clip(aoi)
+    .reproject(workProj);
   var remainingIds = remainingJunctions
-    .connectedComponents(kernel, 1024)
+    .connectedComponents(kernel, MAX_COMPONENT_SIZE)
     .select('labels')
     .toInt64()
-    .unmask(0);
+    .unmask(0)
+    .clip(aoi)
+    .reproject(workProj);
 
   rawLinks = rawLinks
     .where(rawLinks.eq(0).and(remainingIds.gt(0)), remainingIds)
     .selfMask()
     .clip(aoi)
+    .reproject(workProj)
     .rename('streamLink');
 
   var rawHist = rawLinks.reduceRegion({
     reducer: ee.Reducer.frequencyHistogram(),
     geometry: aoi,
     scale: scale,
-    maxPixels: 1e8,
+    maxPixels: MAX_PIXELS,
+    tileScale: TILE_SCALE,
     bestEffort: true
   }).get('streamLink');
   var hist = ee.Dictionary(ee.Algorithms.If(rawHist, rawHist, ee.Dictionary({})));
@@ -182,15 +195,19 @@ function segmentStreams(flowDir, streams, aoi, scale) {
 
   return ee.Image(ee.Algorithms.If(
     linkCount.gt(0),
-    rawLinks.remap(rawKeys, seqIds).toInt32().rename('streamLink'),
-    ee.Image(0).toInt32().selfMask().rename('streamLink')
+    rawLinks.remap(rawKeys, seqIds)
+      .toInt32()
+      .clip(aoi)
+      .reproject(workProj)
+      .rename('streamLink'),
+    ee.Image(0).toInt32().selfMask().clip(aoi).reproject(workProj).rename('streamLink')
   ));
 }
 
-// Convert the clipped stream link grid to one LineString feature per link,
-// retaining only valid line geometries with GridCode and LinkID properties.
-function buildDrainageLines(links, acc, aoi, scale) {
-  var clippedLinks = links.clip(aoi);
+// Convert the clipped 90 m stream link grid to one LineString feature per
+// link, retaining only valid line geometries with GridCode and LinkID.
+function buildDrainageLines(links, acc, aoi, workProj, scale) {
+  var clippedLinks = links.clip(aoi).reproject(workProj);
 
   // Step 1: Vectorize the clipped link grid to obtain per-link footprints.
   var linkVectors = clippedLinks.reduceToVectors({
@@ -199,29 +216,37 @@ function buildDrainageLines(links, acc, aoi, scale) {
     geometryType: 'polygon',
     eightConnected: true,
     labelProperty: 'LinkID',
-    maxPixels: 1e8
+    maxPixels: MAX_PIXELS,
+    tileScale: TILE_SCALE,
+    bestEffort: true
   });
 
   // Distinct LinkIDs guarantee at most one output feature per stream link.
   var linkIds = linkVectors.aggregate_array('LinkID').distinct();
-  var coordAccImg = ee.Image.pixelLonLat().addBands(acc.rename('flowAccum'));
 
-  // Step 2: For each link, sample its pixel centers inside the vectorized
-  // footprint, order vertices by ascending flow accumulation (head-to-outlet),
-  // and assemble a LineString geometry.
+  // Step 2: Sample all stream pixel centers once across the AOI with lon/lat,
+  // flow accumulation, and LinkID rather than running N separate .sample()
+  // aggregations inside map.
+  var allStreamPts = ee.Image.pixelLonLat()
+    .clip(aoi)
+    .reproject(workProj)
+    .addBands(acc.clip(aoi).reproject(workProj).rename('flowAccum'))
+    .addBands(clippedLinks.rename('LinkID'))
+    .updateMask(clippedLinks.gt(0))
+    .clip(aoi)
+    .sample({
+      region: aoi,
+      scale: scale,
+      geometries: false,
+      tileScale: TILE_SCALE
+    });
+
+  // Step 3: For each link, filter its sampled stream pixels, order vertices by
+  // ascending flow accumulation (head-to-outlet), and assemble a LineString.
   var rawLines = ee.FeatureCollection(linkIds.map(function(id) {
     var linkId = ee.Number(id).toInt();
-    var linkRegion = linkVectors
+    var pts = allStreamPts
       .filter(ee.Filter.eq('LinkID', linkId))
-      .geometry();
-
-    var pts = coordAccImg
-      .updateMask(clippedLinks.eq(linkId))
-      .sample({
-        region: linkRegion,
-        scale: scale,
-        geometries: false
-      })
       .sort('flowAccum');
 
     var ptList = pts.toList(pts.size().max(1));
@@ -231,22 +256,26 @@ function buildDrainageLines(links, acc, aoi, scale) {
     });
 
     var hasLine = coords.size().gte(2);
+    var fallbackGeom = linkVectors
+      .filter(ee.Filter.eq('LinkID', linkId))
+      .geometry()
+      .centroid(scale);
     var geom = ee.Geometry(ee.Algorithms.If(
       hasLine,
       ee.Geometry.LineString(coords),
-      linkRegion.centroid(1)
+      fallbackGeom
     ));
 
     return ee.Feature(geom, {
       GridCode: linkId,
       LinkID: linkId,
       vertexCount: coords.size(),
-      length_m: ee.Algorithms.If(hasLine, geom.length(1), 0),
+      length_m: ee.Algorithms.If(hasLine, geom.length(scale), 0),
       geomType: geom.type()
     });
   }));
 
-  // Step 3: Keep only genuine line geometries (exclude 1-pixel reaches).
+  // Step 4: Keep only genuine line geometries (exclude 1-pixel reaches).
   return rawLines.filter(
     ee.Filter.inList('geomType', ['LineString', 'MultiLineString'])
   );
@@ -254,12 +283,27 @@ function buildDrainageLines(links, acc, aoi, scale) {
 
 // Return the user's drawn geometry if present, otherwise use defaultAoi.
 function getActiveAoi() {
-  var layers = Map.drawingTools().layers();
-  for (var i = 0; i < layers.length(); i++) {
-    var layer = layers.get(i);
-    if (layer.geometries().length() > 0) {
-      return layer.toGeometry();
+  try {
+    var layers = Map.drawingTools().layers();
+    var count = (typeof layers.length === 'function') ? layers.length() : layers.length;
+    if (typeof count !== 'number') {
+      count = ee.Number(count).getInfo();
     }
+    for (var i = 0; i < count; i++) {
+      var layer = (typeof layers.get === 'function') ? layers.get(i) : layers[i];
+      if (layer && layer.geometries) {
+        var geoms = layer.geometries();
+        var gcount = (typeof geoms.length === 'function') ? geoms.length() : geoms.length;
+        if (typeof gcount !== 'number') {
+          gcount = ee.Number(gcount).getInfo();
+        }
+        if (gcount > 0) {
+          return layer.toGeometry();
+        }
+      }
+    }
+  } catch (e) {
+    // Fall back to defaultAoi if drawing tools are unavailable or empty.
   }
   return defaultAoi;
 }
@@ -276,15 +320,15 @@ function buildAoiOutline(aoi) {
 // Run drainage line vectorization, add layers, and print feature count.
 function runDrainageLineProcessing() {
   var aoi = getActiveAoi();
-  var dem = demList[demSelect.getValue()];
   var streamThresh = thresholdSlider.getValue();
-  var accIters = iterSlider.getValue();
 
-  var fdir = D8Algorithm(dem);
-  var acc = flowAccumulation(fdir, aoi, accIters);
-  var streams = acc.gte(streamThresh).rename('stream');
-  var links = segmentStreams(fdir, streams, aoi, ANALYSIS_SCALE_M);
-  var drainageLines = buildDrainageLines(links, acc, aoi, ANALYSIS_SCALE_M);
+  var hydro = loadMeritHydro(aoi);
+  var streams = hydro.acc.gte(streamThresh)
+    .clip(aoi)
+    .reproject(hydro.proj)
+    .rename('stream');
+  var links = segmentStreams(hydro.fdir, streams, aoi, hydro.proj, ANALYSIS_SCALE_M);
+  var drainageLines = buildDrainageLines(links, hydro.acc, aoi, hydro.proj, ANALYSIS_SCALE_M);
 
   Map.layers().reset();
   Map.centerObject(aoi, 12);
@@ -306,20 +350,11 @@ Map.drawingTools().setShown(true);
 Map.drawingTools().setDrawModes(['polygon', 'rectangle']);
 
 // Build UI controls matching the repository's Code Editor tools.
-var demNames = Object.keys(demList);
-var demSelect = ui.Select({items: demNames, value: demNames[0]});
 var thresholdSlider = ui.Slider({
   min: 25,
   max: 2000,
   value: 100,
   step: 25,
-  style: {stretch: 'horizontal'}
-});
-var iterSlider = ui.Slider({
-  min: 40,
-  max: 200,
-  value: 100,
-  step: 20,
   style: {stretch: 'horizontal'}
 });
 var runBtn = ui.Button({
@@ -329,9 +364,13 @@ var runBtn = ui.Button({
 var resetBtn = ui.Button({
   label: 'Reset to Default AOI',
   onClick: function() {
-    var layers = Map.drawingTools().layers();
-    while (layers.length() > 0) {
-      layers.remove(layers.get(0));
+    try {
+      var layers = Map.drawingTools().layers();
+      while (layers.length() > 0) {
+        layers.remove(layers.get(0));
+      }
+    } catch (e) {
+      // Clearing drawn geometries is best effort only.
     }
     runDrainageLineProcessing();
   }
@@ -339,9 +378,8 @@ var resetBtn = ui.Button({
 
 var panel = ui.Panel([
   ui.Label('Drainage Line Processing', {fontWeight: 'bold'}),
-  ui.Label('Select DEM:'), demSelect,
-  ui.Label('Stream threshold (cells):'), thresholdSlider,
-  ui.Label('Accumulation iterations:'), iterSlider,
+  ui.Label('Hydrography: MERIT Hydro (90 m fixed grid)'),
+  ui.Label('Stream threshold (90 m cells):'), thresholdSlider,
   ui.Label('Draw a polygon or rectangle to override the default AOI.'),
   runBtn,
   resetBtn
